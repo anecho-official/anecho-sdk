@@ -4,3 +4,8 @@ __pycache__/
 dist/
 node_modules/
 .history/
+
+# Local keys, licence cache and customer models
+.env
+.anecho/
+*.anecho

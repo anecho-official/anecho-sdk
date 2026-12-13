@@ -7,6 +7,7 @@ const crypto = require('crypto');
 const { execFileSync, spawnSync } = require('child_process');
 const os = require('os');
 const { Model, Processor, ProcessorParameter, align } = require('./processor');
+const { UsageReporter } = require('./telemetry');
 const { readWav, writeWav } = require('./wav');
 
 const USAGE = `anecho — voice-focus runtime
@@ -19,10 +20,11 @@ const USAGE = `anecho — voice-focus runtime
 
 options
   --level 0.8     dry/wet, 0..1        --gain -6    dB on the enhanced path
-  --license TOKEN or env ANECHO_LICENSE   licence token from your dashboard
-  --key KEY       or env ANECHO_API_KEY   API key, used by fetch
-  --bypass        return the input     --no-play    mic: do not play back
+  --key KEY       or env ANECHO_API_KEY   fetch, process and mic (automatic licensing)
+  --license TOKEN or env ANECHO_LICENSE   use an existing token for process or mic
+  --bypass        copy the input       --no-play    mic: do not play back
 
+Get a key at https://app.anecho.ai/onboarding. Start with "anecho fetch".
 fetch talks to https://app.anecho.ai (env ANECHO_API_BASE overrides), saves the
 file under the server's name (anecho_<alias>.anecho) and verifies its sha256.
 `;
@@ -35,7 +37,6 @@ function parse(argv) {
               keep: null, device: null, list: false, args: [],
               // A licence travels either way; the env var keeps it out of shell history.
               license: process.env.ANECHO_LICENSE || '',
-              // Same rule for the API key — used only by `fetch`.
               key: process.env.ANECHO_API_KEY || '' };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -72,8 +73,8 @@ function resample(x, from, to) {
 function enhanceSignal(model, proc, samples, rate) {
   const sig = resample(samples, rate, model.sampleRate);
   const B = proc.config.blockSize;
-  const pad = (B - (sig.length % B)) % B;
-  const padded = new Float32Array(sig.length + pad);
+  // Drain the delayed samples, even if the input ends exactly on a hop.
+  const padded = new Float32Array(Math.ceil((sig.length + model.audioDelay) / B) * B);
   padded.set(sig);
   const chunks = [];
   for (let i = 0; i < padded.length; i += B) chunks.push(proc.process(padded.subarray(i, i + B)));
@@ -85,34 +86,70 @@ function enhanceSignal(model, proc, samples, rate) {
 
 const rms = (x) => 10 * Math.log10(x.reduce((a, v) => a + v * v, 0) / Math.max(x.length, 1) + 1e-12);
 
-function cmdProcess(argv) {
-  const f = parse(argv);
-  const [modelPath, inPath, outPath] = f.args;
-  if (!outPath) { console.log(USAGE); process.exit(1); }
-  if (!fs.existsSync(inPath)) {
-    const dir = path.dirname(inPath) || '.';
-    const wavs = fs.existsSync(dir) ? fs.readdirSync(dir).filter((f) => f.toLowerCase().endsWith('.wav')) : [];
-    console.error(`no such file: ${inPath}` + (wavs.length ? `\n  WAVs there: ${wavs.slice(0, 8).join(', ')}` : ''));
-    process.exit(1);
+async function withProcessor(modelPath, f, run) {
+  if (!f.license && !f.key) {
+    throw new Error('Set ANECHO_API_KEY to your dashboard key (https://app.anecho.ai/onboarding) or provide ANECHO_LICENSE.');
+  }
+  if (!fs.existsSync(modelPath)) {
+    throw new Error(`No model at ${modelPath}. Run "anecho fetch" and use the filename it prints.`);
   }
   const model = Model.fromFile(modelPath);
-  const proc = new Processor(model, f.license);
+  let reporter, token = f.license;
+  if (!token) {
+    // Switching accounts or API hosts must never reuse another licence.
+    const host = apiBase();
+    const id = crypto.createHash('sha256').update(host).update(f.key).digest('hex');
+    reporter = new UsageReporter(f.key, {
+      endpoint: host + '/api/v1/license/refresh',
+      stateDir: path.join(os.homedir(), '.anecho', 'cli', id),
+    });
+    try {
+      token = await reporter.ensureLicense();
+    } catch {
+      throw new Error('Could not obtain a licence. Check ANECHO_API_KEY and your network connection.');
+    }
+  }
+  const proc = new Processor(model, token);
   const ctx = proc.getContext();
   ctx.setParameter(ProcessorParameter.EnhancementLevel, f.level);
   ctx.setParameter(ProcessorParameter.VoiceGain, f.gain);
-  ctx.setParameter(ProcessorParameter.Bypass, f.bypass);
+  reporter?.attach(proc);
+  reporter?.start();
+  try {
+    await run(model, proc);
+  } finally {
+    await reporter?.stop();
+  }
+}
 
-  const w = readWav(inPath);
-  console.log(`${inPath}: ${(w.samples.length / w.rate).toFixed(1)} s, ${w.rate} Hz, ${w.channels} ch`);
-  console.log(`model ${model.id} at ${model.sampleRate} Hz, delay ${model.audioDelay} samples ` +
-              `(${Math.round((model.audioDelay * 1000) / model.sampleRate)} ms)`);
-  const t0 = Date.now();
-  const out = enhanceSignal(model, proc, w.samples, w.rate);
-  const secs = w.samples.length / w.rate;
-  console.log(`level: in ${rms(w.samples).toFixed(1)} dBFS -> out ${rms(out).toFixed(1)} dBFS ` +
-              `(${(secs / ((Date.now() - t0) / 1000)).toFixed(1)}x real time)`);
-  writeWav(outPath, out, w.rate, w.bits === 8 ? 8 : 16);
-  console.log(`written ${outPath}`);
+function cmdProcess(argv) {
+  const f = parse(argv);
+  const [modelPath, inPath, outPath] = f.args;
+  if (!outPath) throw new Error(USAGE);
+  if (!fs.existsSync(inPath)) {
+    const dir = path.dirname(inPath) || '.';
+    const wavs = fs.existsSync(dir) ? fs.readdirSync(dir).filter((f) => f.toLowerCase().endsWith('.wav')) : [];
+    throw new Error(`no such file: ${inPath}` + (wavs.length ? `\n  WAVs there: ${wavs.slice(0, 8).join(', ')}` : ''));
+  }
+  return withProcessor(modelPath, f, (model, proc) => {
+    const w = readWav(inPath);
+    if (f.bypass) {
+      // Preserve every sample, channel and WAV header without delay compensation.
+      fs.copyFileSync(inPath, outPath);
+      console.log(`written ${outPath} (bypass)`);
+      return;
+    }
+    console.log(`${inPath}: ${(w.samples.length / w.rate).toFixed(1)} s, ${w.rate} Hz, ${w.channels} ch`);
+    console.log(`model ${model.id} at ${model.sampleRate} Hz, delay ${model.audioDelay} samples ` +
+                `(${Math.round((model.audioDelay * 1000) / model.sampleRate)} ms)`);
+    const t0 = Date.now();
+    const out = enhanceSignal(model, proc, w.samples, w.rate);
+    const secs = w.samples.length / w.rate;
+    console.log(`level: in ${rms(w.samples).toFixed(1)} dBFS -> out ${rms(out).toFixed(1)} dBFS ` +
+                `(${(secs / ((Date.now() - t0) / 1000)).toFixed(1)}x real time)`);
+    writeWav(outPath, out, w.rate, w.bits === 8 ? 8 : 16);
+    console.log(`written ${outPath}`);
+  });
 }
 
 function listDevices() {
@@ -140,6 +177,10 @@ function cmdMic(argv) {
     for (const [i, n] of devices) console.log(`  [${i}] ${n}`);
     return;
   }
+  return withProcessor(modelPath, f, (model, proc) => recordAndPlay(f, devices, model, proc));
+}
+
+function recordAndPlay(f, devices, model, proc) {
   const prefer = ['микрофон', 'microphone', 'macbook', 'built-in'];
   const avoid = ['zoom', 'ndi', 'blackhole', 'loopback', 'virtual'];
   const device = f.device ?? (devices.find(([, n]) => prefer.some((k) => n.toLowerCase().includes(k)) &&
@@ -148,7 +189,6 @@ function cmdMic(argv) {
   fs.mkdirSync(dir, { recursive: true });
   const raw = path.join(dir, 'recorded.wav'), enh = path.join(dir, 'enhanced.wav');
 
-  const model = Model.fromFile(modelPath);
   console.log(`model ${model.id}  |  input [${device}] ${(devices.find(([i]) => i === device) || [, '?'])[1]}`);
   console.log(`recording ${f.seconds} s — speak now`);
   try {
@@ -156,18 +196,13 @@ function cmdMic(argv) {
                             '-t', String(f.seconds), '-ac', '1', '-ar', String(model.sampleRate),
                             '-c:a', 'pcm_s16le', '-y', raw]);
   } catch (e) {
-    console.error('ffmpeg failed. If this mentions permissions, grant microphone access to your\n' +
-                  'terminal in System Settings -> Privacy & Security -> Microphone, then run again.');
-    process.exit(1);
+    throw new Error('Microphone capture requires macOS, ffmpeg and microphone permission for your terminal.');
   }
-  const proc = new Processor(model, f.license);
-  const ctx = proc.getContext();
-  ctx.setParameter(ProcessorParameter.EnhancementLevel, f.level);
-  ctx.setParameter(ProcessorParameter.VoiceGain, f.gain);
   const w = readWav(raw);
-  const out = enhanceSignal(model, proc, w.samples, w.rate);
+  const out = f.bypass ? w.samples : enhanceSignal(model, proc, w.samples, w.rate);
   console.log(`level: recorded ${rms(w.samples).toFixed(1)} dBFS -> enhanced ${rms(out).toFixed(1)} dBFS`);
-  writeWav(enh, out, w.rate);
+  if (f.bypass) fs.copyFileSync(raw, enh);
+  else writeWav(enh, out, w.rate);
   if (f.play) {
     for (const [p, label] of [[raw, 'the recording'], [enh, 'the enhanced version']]) {
       console.log(`  playing ${label} …`);
@@ -242,14 +277,16 @@ async function cmdFetch(argv) {
   console.log(`${name}  ${buf.length} bytes  sha256 ${sha}${expected ? '  (verified)' : ''}`);
 }
 
-const [cmd, ...rest] = process.argv.slice(2);
-try {
-  if (cmd === 'process') cmdProcess(rest);
-  else if (cmd === 'mic') cmdMic(rest);
-  else if (cmd === 'inspect') cmdInspect(rest);
-  else if (cmd === 'fetch') cmdFetch(rest).catch((e) => { console.error(String(e.message || e)); process.exit(1); });
-  else { console.log(USAGE); process.exit(cmd ? 1 : 0); }
-} catch (e) {
-  console.error(String(e.message || e));
-  process.exit(1);
+async function main([cmd, ...rest]) {
+  if (cmd === 'process') return cmdProcess(rest);
+  if (cmd === 'mic') return cmdMic(rest);
+  if (cmd === 'inspect') return cmdInspect(rest);
+  if (cmd === 'fetch') return cmdFetch(rest);
+  if (cmd && cmd !== '--help' && cmd !== '-h') throw new Error(USAGE);
+  console.log(USAGE);
 }
+
+main(process.argv.slice(2)).catch((error) => {
+  console.error(error.message || String(error));
+  process.exitCode = 1;
+});

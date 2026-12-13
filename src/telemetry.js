@@ -60,7 +60,7 @@ class UsageReporter {
     try {
       fs.mkdirSync(path.dirname(this.statePath), { recursive: true });
       const tmp = this.statePath + '.tmp';
-      fs.writeFileSync(tmp, JSON.stringify(lic));
+      fs.writeFileSync(tmp, JSON.stringify(lic), { mode: 0o600 });
       fs.renameSync(tmp, this.statePath);
     } catch { /* a cache miss on next start, not a failure */ }
   }

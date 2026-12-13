@@ -4,7 +4,7 @@ Primary-speaker isolation that runs in **your** process. 16 kHz, 15 ms of
 algorithmic delay, real-time on one CPU core, no network in the audio path.
 
 - **Node** (this repo root): pure JavaScript, zero dependencies, Node ≥ 18, CLI included
-- **Python** (`python/`): numpy + torch, Python ≥ 3.10
+- **Python** (`python/`): numpy, torch and cryptography, Python ≥ 3.10
 - The two runtimes execute the same model file and are cross-tested to −58 dB
   against each other
 
@@ -12,76 +12,96 @@ Audio never leaves the process — you can read that invariant straight from
 `src/telemetry.js` / `python/anecho/telemetry.py`: the usage reporter sends
 processed **durations**, a model id and an SDK version. Nothing else, ever.
 
-## Installation
+## Quick start with a WAV file
 
-Until the registry releases land, install straight from GitHub:
+Create a **Test** key in the [dashboard](https://app.anecho.ai/onboarding).
+Keep the dashboard open. In a new project directory with Node.js 18+,
+npm, Git and curl, run these lines in Bash or Zsh. At the prompt, paste
+the full key and press Enter. The input stays hidden.
 
 ```bash
-# Node — the repo root is the npm package
 npm install github:anecho-official/anecho-sdk
-
-# Python
-pip install "git+https://github.com/anecho-official/anecho-sdk.git#subdirectory=python"
+printf 'Anecho API key: ' && read -rs ANECHO_API_KEY && export ANECHO_API_KEY && echo
 ```
 
-You also need an **API key** and your **model file** (a per-customer `.anecho`)
-from [app.anecho.ai](https://app.anecho.ai).
-
-## Download your model
-
-Your API key is also your download key — the CLI fetches the model file and
-verifies its sha256 against the server's header:
+In the same terminal, download the model and process a short café recording.
 
 ```bash
-export ANECHO_API_KEY=sk_...
-npx github:anecho-official/anecho-sdk fetch --list   # versions available to you
-npx github:anecho-official/anecho-sdk fetch          # the current model (v8_2)
+npx anecho fetch
+curl -fsSL https://anecho.ai/audio/cafe-raw.wav -o in.wav
+npx anecho process anecho_v8_2.anecho in.wav out.wav
 ```
 
-No Node handy? The same endpoint speaks plain HTTP:
+Compare `in.wav` and `out.wav`. To try your own recording, replace `in.wav`
+with a PCM WAV path. Keep the key and the downloaded model out of version control.
+
+`fetch` prints the filename and checks the SHA-256 digest. If your default
+version differs, use the filename it prints in every example below.
+`process` and `mic` use the same API key to obtain a licence and report usage.
+The first run needs internet access. Audio stays on your computer.
 
 ```bash
-curl -H "Authorization: Bearer $ANECHO_API_KEY" -O -J \
-  https://app.anecho.ai/api/v1/models/v8_2
+npx anecho fetch --list
+npx anecho inspect anecho_v8_2.anecho
+npx anecho process anecho_v8_2.anecho in.wav enhanced.wav --level 0.8 --gain 3
+npx anecho process anecho_v8_2.anecho in.wav control.wav --bypass
+
+# Optional on macOS with ffmpeg and microphone permission
+npx anecho mic anecho_v8_2.anecho --seconds 10
 ```
 
-## Quick start
+If an older CLI reports `malformed license token`, update the SDK from GitHub.
+Check that `ANECHO_API_KEY` is set in this shell and unset any stale
+`ANECHO_LICENSE`. The latter accepts a signed token only.
 
-Hear it before you write any code:
+## Node.js
 
-```bash
-npx anecho mic anecho.ai_focus_model_16khz_v8_2.anecho --seconds 10   # record, process, play both back
-```
-
-Node:
+Save as `example.mjs` and run `node example.mjs` from the same directory.
+Replace the silent block with your own mono float32 audio at 16 kHz.
 
 ```js
-const { Model, Processor, UsageReporter } = require("@anecho-official/sdk");
+import { Model, Processor, UsageReporter } from "@anecho-official/sdk";
 
 const reporter = new UsageReporter(process.env.ANECHO_API_KEY);
-const model = Model.fromFile("anecho.ai_focus_model_16khz_v8_2.anecho");
+const model = Model.fromFile("anecho_v8_2.anecho");
 const proc = new Processor(model, await reporter.ensureLicense());
 reporter.attach(proc);
 reporter.start();
-
-// float32 mono at 16 kHz in, the same number of samples out, 15 ms behind
-const enhanced = proc.process(block);
+try {
+  const block = new Float32Array(model.blockSize);
+  const enhanced = proc.process(block);
+  console.log(enhanced.length, "samples");
+} finally {
+  await reporter.stop();
+}
 ```
 
-Python:
+## Python
+
+With Python 3.10+ and `ANECHO_API_KEY` set in the same shell, install the
+package and download the model if you skipped the Node.js steps.
+
+```bash
+pip install "git+https://github.com/anecho-official/anecho-sdk.git#subdirectory=python"
+curl -fsS -H "Authorization: Bearer $ANECHO_API_KEY" -OJ https://app.anecho.ai/api/v1/models/default
+```
 
 ```python
 import os
+import numpy as np
 from anecho import Model, Processor, UsageReporter
 
 reporter = UsageReporter(os.environ["ANECHO_API_KEY"])
-model = Model.from_file("anecho.ai_focus_model_16khz_v8_2.anecho")
+model = Model.from_file("anecho_v8_2.anecho")
 proc = Processor(model, reporter.ensure_license())
 reporter.attach(proc)
 reporter.start()
-
-for block in blocks:                 # np.float32 mono @ 16 kHz
+try:
+    block = np.zeros(model.optimal_block_size(), dtype=np.float32)
     enhanced = proc.process(block)
+    print(len(enhanced), "samples")
+finally:
+    reporter.stop()
 ```
 
 ## Model version
@@ -118,11 +138,9 @@ One stream ≈ one fifth of one core; plan capacity accordingly.
   algorithmic delay and come back as silence — exactly as the delay says.
 - The natural block is one hop: `model.blockSize` / `model.optimal_block_size()`
   (240 samples = 15 ms). Any multiple of it works identically.
-- Blocks that are **not** hop multiples require
-  `ProcessorConfig(..., variableBlockSize: true)`; the processor then buffers one
-  extra hop, and its own `audioDelay` reports the true total (480 samples).
-  Streaming output equals one-shot output for every block size — that equality is
-  regression-tested.
+- Use complete hops for predictable latency. For a finite recording, pad
+  with silence to drain the delay, then trim the leading delay and keep
+  the original sample count. The CLI handles this for WAV files.
 - One `Processor` = one stream. For a new stream call `getContext().reset()` or
   make a new instance.
 
@@ -155,7 +173,6 @@ fresh short-lived licence token in the same round trip.
 ```js
 const reporter = new UsageReporter(apiKey, {
   intervalMs: 300_000,          // report/refresh cadence
-  stateDir: "~/.anecho",        // token cache — survives restarts
 });
 const token = await reporter.ensureLicense();  // cached when fresh, network when not
 reporter.attach(proc);
@@ -195,12 +212,16 @@ except errors.LicenseExpiredError:
 ## CLI
 
 ```
+anecho fetch   [alias] [--list]
 anecho process <model.anecho> <in.wav> <out.wav> [--level 0..1] [--gain dB] [--bypass]
 anecho mic     <model.anecho> [--seconds N] [--device N] [--list] [--keep DIR]
 anecho inspect <model.anecho>
 ```
 
-Licence token via `--license TOKEN` or the `ANECHO_LICENSE` environment variable.
+Set `ANECHO_API_KEY` for `fetch`, `process` and `mic`. The CLI also accepts
+`--key KEY`. If you supply a signed licence through `--license TOKEN` or
+`ANECHO_LICENSE`, it takes precedence for processing and disables automatic
+refresh. `inspect` and `mic --list` require no credentials.
 
 ## Voice agents — a working example
 

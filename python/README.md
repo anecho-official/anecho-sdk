@@ -273,6 +273,11 @@ ctx.setParameter(ProcessorParameter.Bypass, true);          // exact passthrough
 attached processor, reports them to your account on an interval, and receives a
 fresh short-lived licence token in the same round trip.
 
+File processing counts the original audio duration once per successful call to
+`enhance()` or `enhanceAsync()`, including files Adaptive inspects and passes
+through. Explicit file bypass, empty files and silence added by the CLI for
+delay compensation do not add usage.
+
 ```js
 const reporter = new UsageReporter(apiKey, {
   intervalMs: 300_000,          // report/refresh cadence

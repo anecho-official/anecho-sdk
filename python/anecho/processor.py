@@ -298,45 +298,51 @@ class Processor:
         process() timing, including its initial delay and same-length output.
         Adaptive passthrough returns the original PCM without delay.
         """
+        x = np.ascontiguousarray(audio, dtype=np.float32)
+        if x.ndim != 1:
+            raise ValueError("Expected mono PCM")
+        if native_blocks and self._adaptive is None:
+            raise ValueError("native_blocks requires an overlap_detector")
+        if not len(x) or self._params[ProcessorParameter.Bypass]:
+            return x.copy()
+        if self._adaptive is not None and not file_overlap(x, self._adaptive.detector):
+            result = x.copy()
+        else:
+            native = self._adaptive is not None and native_blocks is not False
+            result = self._enhance_selected(x, native)
+        # Count successful inputs once, including a detector's decision to pass through.
+        self._processed_samples += len(x)
+        return result
+
+    def _enhance_selected(self, x: np.ndarray, native_blocks: bool) -> np.ndarray:
         import torch
 
-        x = np.ascontiguousarray(audio, dtype=np.float32)
-        if self._adaptive is not None:
-            if x.ndim != 1:
-                raise ValueError("Expected mono PCM")
-            bypass = self._params[ProcessorParameter.Bypass] or not file_overlap(x, self._adaptive.detector)
-            self._processed_samples += len(x)
-            if bypass:
-                return x.copy()
-            _pin_torch_threads(torch)
-            if native_blocks is not False:
-                # Share verified weights, never share a call's state or pending job.
-                local = copy(self)
-                local.config = replace(self.config, overlap_detector=None, detection_executor=None)
-                local._adaptive = None
-                local._reset()
-                hop = self.model.hop
-                z = np.pad(x, (0, (-len(x)) % hop))
-                out = np.empty_like(z)
-                for i in range(0, len(z), hop):
-                    out[i:i+hop] = local.process(z[i:i+hop])
-                return out[:len(x)]
-            # Complete the final STFT window, then trim padding to the original length.
-            hop = self.model.hop
-            padded = np.pad(x, (0, (-len(x)) % hop + self.model.n_fft - hop))
-        else:
-            if native_blocks:
-                raise ValueError("native_blocks requires an overlap_detector")
-            padded = x
+        _pin_torch_threads(torch)
+        hop, n_fft = self.model.hop, self.model.n_fft
+        if native_blocks:
+            # Share verified weights, never share a call's state or pending job.
+            local = copy(self)
+            local.config = replace(self.config, overlap_detector=None, detection_executor=None)
+            local._adaptive = None
+            local._reset()
+            z = np.pad(x, (0, (-len(x)) % hop))
+            out = np.empty_like(z)
+            for i in range(0, len(z), hop):
+                out[i:i+hop] = local.process(z[i:i+hop])
+            return out[:len(x)]
+        # A single uncentred frame has no fully overlapped samples. Put a short
+        # clip between complete windows, then discard both synthetic edges.
+        short = not self.model.graph.numerics.stft.get("center") and len(x) < n_fft + hop
+        offset = n_fft - hop if short else 0
+        padded = x
+        if short or self._adaptive is not None:
+            padded = np.pad(x, (offset, (-len(x)) % hop + n_fft - hop))
         with torch.no_grad():
             y = self._ex.run({"wav": torch.from_numpy(padded)[None]})["wav"]
-        out = y[0].numpy()
+        out = y[0, offset:offset + len(x)].numpy()
         gain = 10.0 ** (self._params[ProcessorParameter.VoiceGain] / 20.0)
         level = self._params[ProcessorParameter.EnhancementLevel]
-        if self._params[ProcessorParameter.Bypass]:
-            return x.copy()
-        n = min(len(out), len(x))
-        return (level * gain * out[:n] + (1.0 - level) * x[:n]).astype(np.float32)
+        return (level * gain * out + (1.0 - level) * x[:len(out)]).astype(np.float32)
 
 
 class VadParameter(Enum):

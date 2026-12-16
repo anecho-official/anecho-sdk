@@ -92,7 +92,6 @@ class Processor {
     const vk = verifyKey !== null ? verifyKey : VERIFY_KEY;
     this.claims = vk.length ? verifyLicense(licenseKey, vk, product, 'enhance')
                             : { dev: true };
-    this.claims = { dev: true };                  // no verify key compiled in
     this.config = config || ProcessorConfig.optimal(model);
     if (this.config.sampleRate !== model.sampleRate) {
       throw new Error(`model is ${model.sampleRate} Hz, got ${this.config.sampleRate}`);
@@ -132,7 +131,6 @@ class Processor {
     this._params[name] = name === ProcessorParameter.Bypass ? Boolean(value) : Number(value);
   }
 
-  /** Enhance one block; returns the same number of samples. */
   /** Milliseconds processed since the last call, and reset the counter. */
   takeProcessedMs() {
     const n = this._processedSamples;
@@ -140,9 +138,16 @@ class Processor {
     return Math.round((n * 1000) / this.config.sampleRate);
   }
 
+  /** Enhance one block; returns the same number of samples. */
   process(block) {
-    const x = Float32Array.from(block);
-    this._processedSamples += x.length;
+    return this._processWithPadding(block, 0);
+  }
+
+  // CLI alignment and delay compensation require silence, not extra usage.
+  _processWithPadding(block, padding) {
+    const x = padding ? new Float32Array(block.length + padding) : Float32Array.from(block);
+    if (padding) x.set(block);
+    this._processedSamples += x.length - padding;
     if (this._params.bypass) return x;
 
     const start = this._adaptive?.observe(x);
@@ -185,49 +190,56 @@ class Processor {
   async enhanceAsync(signal, { nativeBlocks = !!this._adaptive } = {}) {
     if (!this._adaptive) return this.enhance(signal, { nativeBlocks });
     const x = Float32Array.from(signal);
-    if (this._params.bypass || !await fileOverlapAsync(x, this._adaptive.detector)) {
-      this._processedSamples += x.length;
-      return x;
-    }
-    this._processedSamples += x.length;
-    return this._enhanceSelected(x, nativeBlocks);
+    if (!x.length || this._params.bypass) return x;
+    const wet = await fileOverlapAsync(x, this._adaptive.detector);
+    return this._finishFile(x, wet, nativeBlocks);
   }
 
   /** Offline, with a separate state from any live call. */
   enhance(signal, { nativeBlocks = !!this._adaptive } = {}) {
     if (nativeBlocks && !this._adaptive) throw new Error("nativeBlocks requires an overlapDetector");
     const x = Float32Array.from(signal);
-    const bypass = this._params.bypass || (this._adaptive && !fileOverlap(x, this._adaptive.detector));
-    if (this._adaptive) this._processedSamples += x.length;
-    if (bypass) return x;
-    return this._enhanceSelected(x, nativeBlocks);
+    if (!x.length || this._params.bypass) return x;
+    const wet = !this._adaptive || fileOverlap(x, this._adaptive.detector);
+    return this._finishFile(x, wet, nativeBlocks);
+  }
+
+  _finishFile(x, wet, nativeBlocks) {
+    const result = wet ? this._enhanceSelected(x, nativeBlocks) : x;
+    // Count successful inputs once, including a detector's decision to pass through.
+    this._processedSamples += x.length;
+    return result;
   }
 
   _enhanceSelected(x, nativeBlocks) {
-    let input = x;
-    if (this._adaptive) {
-      const { hop, nFft } = this.model;
-      if (nativeBlocks) {
-        const local = Object.assign(Object.create(Processor.prototype), this);
-        local.config = { ...this.config, overlapDetector: null };
-        local._reset();
-        const padded = new Float32Array(Math.ceil(x.length / hop) * hop);
-        padded.set(x);
-        const out = new Float32Array(padded.length);
-        for (let i = 0; i < padded.length; i += hop) {
-          out.set(local.process(padded.subarray(i, i + hop)), i);
-        }
-        return out.subarray(0, x.length);
+    const { hop, nFft } = this.model;
+    if (nativeBlocks) {
+      const local = Object.assign(Object.create(Processor.prototype), this);
+      local.config = { ...this.config, overlapDetector: null };
+      local._reset();
+      const padded = new Float32Array(Math.ceil(x.length / hop) * hop);
+      padded.set(x);
+      const out = new Float32Array(padded.length);
+      for (let i = 0; i < padded.length; i += hop) {
+        out.set(local.process(padded.subarray(i, i + hop)), i);
       }
-      input = new Float32Array(Math.ceil(x.length / hop) * hop + nFft - hop);
-      input.set(x);
+      return out.subarray(0, x.length);
     }
-    const y = this._ex.run({ wav: { d: input, s: [1, input.length] } }).wav.d;
+    // A single uncentred frame has no fully overlapped samples. Put a short
+    // clip between complete windows, then discard both synthetic edges.
+    const short = !this.model.graph.numerics.stft.center && x.length < nFft + hop;
+    const offset = short ? nFft - hop : 0;
+    let input = x;
+    if (short || this._adaptive) {
+      input = new Float32Array(offset + Math.ceil(x.length / hop) * hop + nFft - hop);
+      input.set(x, offset);
+    }
+    const result = this._ex.run({ wav: { d: input, s: [1, input.length] } }).wav.d;
+    const y = result.subarray(offset, offset + x.length);
     const gain = Math.pow(10, this._params.voice_gain / 20);
     const level = this._params.enhancement_level;
-    const n = Math.min(y.length, x.length);
-    const out = new Float32Array(n);
-    for (let i = 0; i < n; i++) out[i] = level * gain * y[i] + (1 - level) * x[i];
+    const out = new Float32Array(y.length);
+    for (let i = 0; i < y.length; i++) out[i] = level * gain * y[i] + (1 - level) * x[i];
     return out;
   }
 

@@ -74,12 +74,11 @@ function enhanceSignal(model, proc, samples, rate) {
   const sig = resample(samples, rate, model.sampleRate);
   const B = proc.config.blockSize;
   // Drain the delayed samples, even if the input ends exactly on a hop.
-  const padded = new Float32Array(Math.ceil((sig.length + model.audioDelay) / B) * B);
-  padded.set(sig);
-  const chunks = [];
-  for (let i = 0; i < padded.length; i += B) chunks.push(proc.process(padded.subarray(i, i + B)));
-  const streamed = new Float32Array(chunks.length * B);
-  chunks.forEach((c, k) => streamed.set(c, k * B));
+  const streamed = new Float32Array(Math.ceil((sig.length + model.audioDelay) / B) * B);
+  for (let i = 0; i < streamed.length; i += B) {
+    const block = sig.subarray(i, i + B);
+    streamed.set(proc._processWithPadding(block, B - block.length), i);
+  }
   const aligned = align(streamed, model.audioDelay, sig.length);
   return resample(aligned, model.sampleRate, rate).subarray(0, samples.length);
 }
@@ -286,7 +285,9 @@ async function main([cmd, ...rest]) {
   console.log(USAGE);
 }
 
-main(process.argv.slice(2)).catch((error) => {
+if (require.main === module) main(process.argv.slice(2)).catch((error) => {
   console.error(error.message || String(error));
   process.exitCode = 1;
 });
+
+module.exports = { enhanceSignal };

@@ -28,11 +28,14 @@ against a closed runtime impossible.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from concurrent.futures import Executor as DetectionExecutor
+from copy import copy
+from dataclasses import dataclass, replace
 from enum import Enum
 
 import numpy as np
 
+from .adaptive import AdaptiveMix, Detector, file_overlap
 from .container import read_model
 from .errors import AudioConfigUnsupportedError, ModelInvalidError
 from .executor import Executor, State
@@ -139,6 +142,8 @@ class ProcessorConfig:
     sample_rate: int
     block_size: int
     variable_block_size: bool = False
+    overlap_detector: Detector | None = None
+    detection_executor: DetectionExecutor | None = None
 
     @staticmethod
     def optimal(model: Model) -> "ProcessorConfig":
@@ -218,6 +223,11 @@ class Processor:
         delay = self.model.audio_delay()
         self._out = np.zeros(delay, dtype=np.float32)
         self._dry = np.zeros(delay, dtype=np.float32)
+        if getattr(self, "_adaptive", None) is not None:
+            self._adaptive.cancel()
+        detector = self.config.overlap_detector
+        self._adaptive = (AdaptiveMix(detector, self.model.sample_rate, delay, self.config.detection_executor)
+                          if detector is not None else None)
 
     def _set_parameter(self, parameter, value) -> None:
         p = ProcessorParameter(parameter)
@@ -240,6 +250,8 @@ class Processor:
         if self._params[ProcessorParameter.Bypass]:
             return block.copy()
 
+        if self._adaptive is not None:
+            start = self._adaptive.observe(block)
         self._pending = np.concatenate([self._pending, block])
         hop = self.model.hop
         n = (len(self._pending) // hop) * hop
@@ -261,7 +273,8 @@ class Processor:
 
         gain = 10.0 ** (self._params[ProcessorParameter.VoiceGain] / 20.0)
         level = self._params[ProcessorParameter.EnhancementLevel]
-        return (level * gain * wet + (1.0 - level) * dry).astype(np.float32)
+        output = (level * gain * wet + (1.0 - level) * dry).astype(np.float32)
+        return self._adaptive.mix(start, dry, output) if self._adaptive is not None else output
 
     def take_processed_ms(self) -> int:
         """Milliseconds processed since the last call, and reset the counter."""
@@ -278,13 +291,45 @@ class Processor:
                                state=self._state, capture=nodes or True)
         return {"wav": out["wav"][0].numpy(), "values": out["values"]}
 
-    def enhance(self, audio: np.ndarray) -> np.ndarray:
-        """Offline: enhance a whole 1-D signal in one pass (no streaming state)."""
+    def enhance(self, audio: np.ndarray, *, native_blocks: bool | None = None) -> np.ndarray:
+        """Process a file without disturbing the current call.
+
+        Adaptive mode defaults to native_blocks. The wet path keeps
+        process() timing, including its initial delay and same-length output.
+        Adaptive passthrough returns the original PCM without delay.
+        """
         import torch
 
         x = np.ascontiguousarray(audio, dtype=np.float32)
+        if self._adaptive is not None:
+            if x.ndim != 1:
+                raise ValueError("Expected mono PCM")
+            bypass = self._params[ProcessorParameter.Bypass] or not file_overlap(x, self._adaptive.detector)
+            self._processed_samples += len(x)
+            if bypass:
+                return x.copy()
+            _pin_torch_threads(torch)
+            if native_blocks is not False:
+                # Share verified weights, never share a call's state or pending job.
+                local = copy(self)
+                local.config = replace(self.config, overlap_detector=None, detection_executor=None)
+                local._adaptive = None
+                local._reset()
+                hop = self.model.hop
+                z = np.pad(x, (0, (-len(x)) % hop))
+                out = np.empty_like(z)
+                for i in range(0, len(z), hop):
+                    out[i:i+hop] = local.process(z[i:i+hop])
+                return out[:len(x)]
+            # Complete the final STFT window, then trim padding to the original length.
+            hop = self.model.hop
+            padded = np.pad(x, (0, (-len(x)) % hop + self.model.n_fft - hop))
+        else:
+            if native_blocks:
+                raise ValueError("native_blocks requires an overlap_detector")
+            padded = x
         with torch.no_grad():
-            y = self._ex.run({"wav": torch.from_numpy(x)[None]})["wav"]
+            y = self._ex.run({"wav": torch.from_numpy(padded)[None]})["wav"]
         out = y[0].numpy()
         gain = 10.0 ** (self._params[ProcessorParameter.VoiceGain] / 20.0)
         level = self._params[ProcessorParameter.EnhancementLevel]

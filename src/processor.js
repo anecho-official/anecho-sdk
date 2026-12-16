@@ -3,6 +3,7 @@
 // context for delay, parameters and reset. Streaming is exact — every stateful node
 // carries its own history — so block-wise output equals one-shot, which the tests
 // assert against the Python runtime rather than assume.
+const { AdaptiveMix, fileOverlap, fileOverlapAsync } = require('./adaptive');
 const { readModel } = require('./container');
 const { Executor, State } = require('./executor');
 const { verifyLicense } = require('./license');
@@ -67,9 +68,10 @@ class Model {
 }
 
 class ProcessorConfig {
-  constructor(sampleRate, blockSize, variableBlockSize = false) {
+  constructor(sampleRate, blockSize, variableBlockSize = false, overlapDetector = null) {
     this.sampleRate = sampleRate; this.blockSize = blockSize;
     this.variableBlockSize = variableBlockSize;
+    this.overlapDetector = overlapDetector;
   }
   static optimal(model) { return new ProcessorConfig(model.sampleRate, model.blockSize); }
 }
@@ -118,6 +120,8 @@ class Processor {
     // available on each and the output never depends on the block size.
     this._out = new Float32Array(delay);
     this._dry = new Float32Array(delay);
+    this._adaptive = this.config.overlapDetector == null ? null :
+      new AdaptiveMix(this.config.overlapDetector, this.model.sampleRate, delay);
   }
 
   _setParameter(name, value) {
@@ -141,6 +145,7 @@ class Processor {
     this._processedSamples += x.length;
     if (this._params.bypass) return x;
 
+    const start = this._adaptive?.observe(x);
     const merged = new Float32Array(this._pending.length + x.length);
     merged.set(this._pending); merged.set(x, this._pending.length);
     const hop = this.model.hop;
@@ -173,14 +178,51 @@ class Processor {
     const level = this._params.enhancement_level;
     const out = new Float32Array(want);
     for (let i = 0; i < want; i++) out[i] = level * gain * wet[i] + (1 - level) * dryOut[i];
-    return out;
+    return this._adaptive ? this._adaptive.mix(start, dryOut, out) : out;
   }
 
-  /** Offline: the whole signal in one pass, no streaming state. */
-  enhance(signal) {
+  /** Use a local async detector to choose the file route before processing. */
+  async enhanceAsync(signal, { nativeBlocks = !!this._adaptive } = {}) {
+    if (!this._adaptive) return this.enhance(signal, { nativeBlocks });
     const x = Float32Array.from(signal);
-    if (this._params.bypass) return x;
-    const y = this._ex.run({ wav: { d: x, s: [1, x.length] } }).wav.d;
+    if (this._params.bypass || !await fileOverlapAsync(x, this._adaptive.detector)) {
+      this._processedSamples += x.length;
+      return x;
+    }
+    this._processedSamples += x.length;
+    return this._enhanceSelected(x, nativeBlocks);
+  }
+
+  /** Offline, with a separate state from any live call. */
+  enhance(signal, { nativeBlocks = !!this._adaptive } = {}) {
+    if (nativeBlocks && !this._adaptive) throw new Error("nativeBlocks requires an overlapDetector");
+    const x = Float32Array.from(signal);
+    const bypass = this._params.bypass || (this._adaptive && !fileOverlap(x, this._adaptive.detector));
+    if (this._adaptive) this._processedSamples += x.length;
+    if (bypass) return x;
+    return this._enhanceSelected(x, nativeBlocks);
+  }
+
+  _enhanceSelected(x, nativeBlocks) {
+    let input = x;
+    if (this._adaptive) {
+      const { hop, nFft } = this.model;
+      if (nativeBlocks) {
+        const local = Object.assign(Object.create(Processor.prototype), this);
+        local.config = { ...this.config, overlapDetector: null };
+        local._reset();
+        const padded = new Float32Array(Math.ceil(x.length / hop) * hop);
+        padded.set(x);
+        const out = new Float32Array(padded.length);
+        for (let i = 0; i < padded.length; i += hop) {
+          out.set(local.process(padded.subarray(i, i + hop)), i);
+        }
+        return out.subarray(0, x.length);
+      }
+      input = new Float32Array(Math.ceil(x.length / hop) * hop + nFft - hop);
+      input.set(x);
+    }
+    const y = this._ex.run({ wav: { d: input, s: [1, input.length] } }).wav.d;
     const gain = Math.pow(10, this._params.voice_gain / 20);
     const level = this._params.enhancement_level;
     const n = Math.min(y.length, x.length);

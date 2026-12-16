@@ -8,9 +8,9 @@ algorithmic delay, real-time on one CPU core, no network in the audio path.
 - The two runtimes execute the same model file and are cross-tested to −58 dB
   against each other
 
-Audio never leaves the process — you can read that invariant straight from
-`src/telemetry.js` / `python/anecho/telemetry.py`: the usage reporter sends
-processed **durations**, a model id and an SDK version. Nothing else, ever.
+Audio processing stays on your machine. The optional Node detector passes PCM
+windows to a local Python worker. Usage reports contain metering information
+such as duration and model ID. They contain no audio.
 
 ## Quick start with a WAV file
 
@@ -103,6 +103,109 @@ try:
 finally:
     reporter.stop()
 ```
+
+## Adaptive Focus (experimental, 16 kHz mono)
+
+Streaming already works with `process()`. To enable automatic mixing, provide a
+local overlap detector in the processor configuration. Without a detector,
+the usual fixed enhancement level and file path are unchanged. The SDK ships
+no segmentation weights and downloads nothing for this option.
+
+- **Calls** use `process(block)`. The first mix is half delay-aligned input,
+  half output at the requested enhancement level. Beginning at 750 ms, the
+  detector examines the last 1.5 s every 250 ms, with zeros for missing history.
+  Two consecutive detections trigger a 250 ms fade to the requested level.
+  That level holds until reset. Use a fresh processor per call and drain
+  metering before reset. Overlap detection cannot identify a lone background
+  speaker or decide when an agent should interrupt.
+- **Files** use `enhance(pcm)`. Five-second windows cover the whole recording.
+  If overlap occurs anywhere, Focus processes the entire file in its native
+  blocks, with independent state. This preserves the streaming delay, so
+  the first 240 samples are silence and the final 240 input samples fall
+  outside the same-length result. Append silence first if the ending matters.
+  Files without overlap pass through unchanged, with zero delay.
+  For an independent, single-pass graph evaluation set `native_blocks=False`
+  or `{nativeBlocks:false}`. Its timing and recognition results can differ.
+
+The detector is an extra computation. For calls, use a background worker,
+warm it before accepting audio, and measure callback times on your deployment
+hardware. The model's 15 ms algorithmic delay excludes detector processing.
+There is at most one outstanding detection per processor. Delayed jobs that
+miss the next interval cannot trigger a switch. Use synchronous detection for
+faster-than-real-time replay.
+
+### Python
+
+Use a trusted local multi-label segmentation checkpoint with independent
+speaker probabilities at about 59 frames per second. Install `pyannote.audio`
+in the application environment. Set `checkpoint_path` to an absolute path to a trusted local
+segmentation model and `device` to `"cpu"`, `"mps"` or `"cuda"` as available.
+This example replaces construction in the
+Python quick start. Keep its licence and usage reporting lifecycle.
+
+```python
+from concurrent.futures import ThreadPoolExecutor
+from pyannote.audio import Model as Segmentation
+from anecho import ProcessorConfig
+from anecho.adaptive import pyannote_detector
+
+segmenter = Segmentation.from_pretrained(checkpoint_path).eval().to(device)
+config = ProcessorConfig.optimal(model)
+config.overlap_detector = pyannote_detector(segmenter)
+with ThreadPoolExecutor(max_workers=1) as worker:
+    config.detection_executor = worker
+    proc = Processor(model, reporter.ensure_license(), config)
+    reporter.attach(proc)
+    reporter.start()
+    try:
+        for block in incoming_blocks:
+            send_audio(proc.process(block))
+    finally:
+        reporter.detach(proc)
+        reporter.stop()
+```
+
+For files, keep the same setup and replace the block loop with
+`result = proc.enhance(pcm)`. A custom detector accepts a float32 PCM window
+and a streaming boolean and returns a boolean. It must be safe to run on
+the configured worker.
+
+### Node.js
+
+The optional [worker example](https://github.com/anecho-official/anecho-sdk/tree/main/examples)
+uses a local Python subprocess with the Python SDK and pyannote.audio
+installed. Only PCM windows and decisions cross the local pipe. The worker ships with
+the Node package. Pass an absolute path to a trusted local checkpoint. Use one
+worker per call. This example uses a GPU on Apple Silicon.
+
+```js
+const { Processor, ProcessorConfig } = require('@anecho-official/sdk');
+const { overlapWorker } = require('@anecho-official/sdk/examples/overlap_worker.js');
+const worker = await overlapWorker({ checkpoint, device: 'mps' });
+try {
+  const config = ProcessorConfig.optimal(model);
+  config.overlapDetector = worker.detect;
+  const proc = new Processor(model, await reporter.ensureLicense(), config);
+  reporter.attach(proc);
+  reporter.start();
+  try {
+    for await (const block of incomingBlocks) sendAudio(proc.process(block));
+  } finally {
+    reporter.detach(proc);
+    await reporter.stop();
+  }
+} finally {
+  worker.close();
+}
+```
+
+Run the snippet inside an async CommonJS function. Set the worker option
+`python` if the Python environment uses an executable other than `python3`. For a file, replace the block loop
+with `const result = await proc.enhanceAsync(pcm)`. A synchronous detector
+can also use `proc.enhance(pcm)`. A custom `overlapDetector(samples, live)`
+receives a Float32Array and returns a boolean or a Promise of a boolean.
+The exported `segmentationDetector(predict)` accepts a synchronous predictor
+returning per-frame arrays of independent speaker probabilities.
 
 ## Model version
 
